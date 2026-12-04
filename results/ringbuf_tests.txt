@@ -1,0 +1,88 @@
+# RingBuf test results
+# 2026-12-04 08:37 UTC | Linux 6.18.44-fc-v1252 x86_64 | 4 CPUs | gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+
+## 1. Stress: exactly-once, corruption, per-producer FIFO (tests/ringbuf/stress.c)
+# args: type(0 SPSC,1 MPSC,2 MPMC,3 BLOCK) producers consumers N capacity
+### release (-O2)
+SPSC  1p1c N=3000000 cap=4 : missing=0 dups=0 corrupt=0 per-producer-order-violations=0
+MPSC  4p1c N=1000000 cap=4 : missing=0 dups=0 corrupt=0 per-producer-order-violations=0
+MPMC  4p1c N=1000000 cap=2 : missing=0 dups=0 corrupt=0 per-producer-order-violations=0
+MPMC  4p4c N=1000000 cap=4 : missing=0 dups=0 corrupt=0 per-producer-order-violations=0
+BLOCK 4p1c N=300000 cap=4 : missing=0 dups=0 corrupt=0 per-producer-order-violations=0
+SPSC  1p1c N=3000000 cap=1024 : missing=0 dups=0 corrupt=0 per-producer-order-violations=0
+MPSC  4p1c N=1000000 cap=1024 : missing=0 dups=0 corrupt=0 per-producer-order-violations=0
+MPMC  4p4c N=1000000 cap=1024 : missing=0 dups=0 corrupt=0 per-producer-order-violations=0
+### BLOCK 4p4c: expected to hang - idle consumers block in Pop_BlockRingBuf forever (no timeout/close API)
+HANG confirmed (killed by timeout after 10 s)
+### ThreadSanitizer
+SPSC  1p1c N=200000 cap=4 : missing=0 dups=0 corrupt=0 per-producer-order-violations=0
+   TSan reports: 0
+MPSC  3p1c N=100000 cap=4 : missing=0 dups=0 corrupt=0 per-producer-order-violations=0
+   TSan reports: 0
+MPMC  3p3c N=100000 cap=4 : missing=0 dups=0 corrupt=0 per-producer-order-violations=0
+   TSan reports: 0
+### AddressSanitizer + UBSan
+SPSC  1p1c N=300000 cap=4 : missing=0 dups=0 corrupt=0 per-producer-order-violations=0
+   sanitizer reports: 0
+MPSC  3p1c N=200000 cap=4 : missing=0 dups=0 corrupt=0 per-producer-order-violations=0
+   sanitizer reports: 0
+MPMC  3p3c N=200000 cap=4 : missing=0 dups=0 corrupt=0 per-producer-order-violations=0
+   sanitizer reports: 0
+BLOCK 3p1c N=100000 cap=4 : missing=0 dups=0 corrupt=0 per-producer-order-violations=0
+   sanitizer reports: 0
+
+## 2. Bug reproducers (see REPORT_RingBuf.md for IDs)
+### C1 stale thread-local cache after ring re-created at same address (e1b_reuse)
+same address reused: 1
+fresh consumer thread popped 7 msgs (expected 1) -> 6 garbage msgs
+### C2 SPSC producer role handed between threads (e2_handoff)
+main pushed 3   -> Size=3
+thread pushed 3 -> Size=6
+main pushed 3   -> Size=6 (expected 9)
+### C3 fd stored in shared header, Del closes another fd (e4b_fd)
+parent: ring fd=3, log fd=4
+log fd valid before Del_SpscRingBuf: yes
+log fd valid after  Del_SpscRingBuf: NO - RingBuf closed the parent's log file
+parent's own ring fd still open (leaked): yes
+RESULT: BUG REPRODUCED
+### H1 Attach on missing file (e3_attach)
+./scripts/run_ringbuf_tests.sh: line 47:  8940 Bus error               "$B/e3_attach" "$B/missing.shm"
+exit=135 (135 = SIGBUS)
+### M1 positive errno / H3 wrong-type attach (e6_errno)
+rc=2 r=(nil)  (rc<0? NO -> 'rc<0' check treats failure as success)  strerror: No such file or directory
+attach MPSC file as MPMC via MAP_EXISTS: rc=0 (Success)
+### M6 MAP_HUGETLB on memfd and non-hugetlbfs file (hp)
+anon+HUGETLB rc=22 Invalid argument
+/dev/shm+HUGETLB rc=22 Invalid argument
+### M8 -DDEBUG in user code hides Push_* prototypes (d.c)
+<repo>/tests/ringbuf/d.c:2:56: warning: implicit declaration of function 'Push_SpscRingBuf'; did you mean 'Pop_SpscRingBuf'? [-Wimplicit-function-declaration]
+### W2 wrapper: Push(const Obj&) (w1.cpp -DCONSTPUSH)
+<repo>/upstream/RingBuf/cpp/RingBufWrapper.hpp:282:31: error: invalid 'static_cast' from type 'const O*' to type 'void*'
+### W1 wrapper: Push(std::string) (w1.cpp -DSTRPUSH)
+free(): double free detected in tcache 2
+./scripts/run_ringbuf_tests.sh: line 54:  8955 Aborted                 "$B/w1s"
+exit=134 (134 = abort)
+
+## 3. Upstream tests
+### RBcreator/test.sh x 100
+runs with an error/empty pop: 1/100
+### RBcreator argument handling
+Error: Capacity must be the power of two and >= 2
+exit=150 (non-power-of-two)
+./scripts/run_ringbuf_tests.sh: line 62:  9858 Segmentation fault      "$WS/RingBuf/RBcreator/RBcreator" --BufType SPSC --ObjNum 2> /dev/null
+exit=139 (missing value; 139 = SIGSEGV)
+### test/cpp (wrapper exercise; contains no assertions)
+release exit=0
+ASan exit=1
+==9864==ERROR: AddressSanitizer: heap-use-after-free on address 0x503000000190 at pc 0x561f0be903fa bp 0x7ffc98050160 sp 0x7ffc98050150
+    #4 0x561f0be8c26e in main <repo>/build/ws/RingBuf/test/cpp/main.cpp:262
+### test/c producer/consumer in integrity mode (separate processes over shared memory)
+SPSC  1c N=100000   producer_exit=0   consumer_exit=0   integrity_errors=0
+MPSC  1c N=100000   producer_exit=0   consumer_exit=0   integrity_errors=0
+MPMC  3c N=100000   producer_exit=0   consumer_exit=0   integrity_errors=0
+MPMC  1c N=100000   producer_exit=0   consumer_exit=0   integrity_errors=0
+BLOCK 3c N=100000   producer_exit=0   consumer_exit=0   integrity_errors=0
+BLOCK 1c N=100000   producer_exit=0   consumer_exit=0   integrity_errors=0
+SPSC  1c N=2000    [negative control] producer_exit=143 consumer_exit=0   integrity_errors=2000
+
+# done

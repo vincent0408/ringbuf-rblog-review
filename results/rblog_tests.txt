@@ -1,0 +1,98 @@
+# RBLog test results (original vs fixed)
+# 2026-12-04 08:31 UTC | Linux 6.18.44-fc-v1252 x86_64 | 4 CPUs | gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+# ring: MPSC created by RBcreator, ObjSize = CalSize -l 1024 = 1088 unless noted; writer: <variant>/bin/RBLogWriter -i 100
+
+==================================================================
+## RBLog
+==================================================================
+### upstream test/TestLog: 3 concurrent processes x 120,000 messages, ring 4096
+delivered 224330 / 360000 (62.31%), drop-notice lines in log: 0
+malformed lines: 0
+### drops by thread count (t_drops: threads x 100,000, return codes counted by caller), ring 4096
+threads=1 sent=100000 ok=100000 FULL=0 CONTENTION=0 FALSE_FULL=0 TOO_LARGE=0 other=0
+   lines in log: 100000
+threads=2 sent=200000 ok=200000 FULL=0 CONTENTION=0 FALSE_FULL=0 TOO_LARGE=0 other=0
+   lines in log: 200000
+threads=4 sent=400000 ok=186543 FULL=213420 CONTENTION=37 FALSE_FULL=0 TOO_LARGE=0 other=0
+   lines in log: 186543
+### message length around logMaxLen=1024 (t_long)
+payload   10 chars (+\n): rc=11 
+payload 1022 chars (+\n): rc=1023 
+payload 1023 chars (+\n): rc=1024 
+payload 1024 chars (+\n): rc=-109 Push size exceeded base obj size
+payload 1025 chars (+\n): rc=-109 Push size exceeded base obj size
+payload 2000 chars (+\n): rc=-109 Push size exceeded base obj size
+payload 3000 chars (+\n): rc=-109 Push size exceeded base obj size
+   logged line length=32
+   logged line length=1044
+   logged line length=1046
+   NUL bytes in log file: 1
+### ring slot (4096) larger than logger expects (1088), ASan build of the producer
+   ASan reports: 1  dynamic-stack-buffer-overflow
+### ring slot too small for logMaxLen (512 < 1088)
+payload   10 chars (+\n): rc=11 
+payload 1022 chars (+\n): rc=-109 Push size exceeded base obj size
+### log names: '../escaped', two names sharing the first 32 chars, 'app' vs 'app   ' (t_name)
+   file: ./escaped.rlog
+   file: ./log/ServiceWithAVeryLongNameThatIsOv.rlog
+   file: ./log/app.rlog
+### RBLogOpen on a ring file that does not exist (t_open)
+./scripts/run_rblog_tests.sh: line 16:  7120 Bus error               "$B/t_open" "$B/does_not_exist.shm"
+   exit=135 (135 = SIGBUS); empty file left behind: yes
+### consumer moved between threads: TryWrite(main) -> Start/Stop(worker) -> TryWrite(main) (t_migrate, 200,000 msgs, ring 1024)
+   exit=124 (HUNG, killed after 30 s)  seq lines=174977 unique=174977 missing=25023 out_of_order=1
+### producer crashed between claiming and publishing a slot (t_stall; RingBuf-level, not fixable in RBLog)
+after simulated crash: accepted=4095 rejected=15905
+   lines in log: 5 (5 written before the crash)
+### producer cost per call (t_lat, 100,000 calls, no contention)
+producer avg cost per RBLog call: 532 ns
+
+==================================================================
+## RBLog-fixed
+==================================================================
+### upstream test/TestLog: 3 concurrent processes x 120,000 messages, ring 4096
+delivered 360000 / 360000 (100.00%), drop-notice lines in log: 0
+malformed lines: 0
+### drops by thread count (t_drops: threads x 100,000, return codes counted by caller), ring 4096
+threads=1 sent=100000 ok=100000 FULL=0 CONTENTION=0 FALSE_FULL=0 TOO_LARGE=0 other=0
+   lines in log: 100000
+threads=2 sent=200000 ok=200000 FULL=0 CONTENTION=0 FALSE_FULL=0 TOO_LARGE=0 other=0
+   lines in log: 200000
+threads=4 sent=400000 ok=399385 FULL=615 CONTENTION=0 FALSE_FULL=0 TOO_LARGE=0 other=0
+   lines in log: 399398
+### message length around logMaxLen=1024 (t_long)
+payload   10 chars (+\n): rc=11 
+payload 1022 chars (+\n): rc=1023 
+payload 1023 chars (+\n): rc=1023 
+payload 1024 chars (+\n): rc=1023 
+payload 1025 chars (+\n): rc=1023 
+payload 2000 chars (+\n): rc=1023 
+payload 3000 chars (+\n): rc=1023 
+   logged line length=32
+   logged line length=1044
+   logged line length=1044
+   logged line length=1044
+   logged line length=1044
+   logged line length=1044
+   logged line length=1044
+   NUL bytes in log file: 0
+### ring slot (4096) larger than logger expects (1088), ASan build of the producer
+   ASan reports: 0  
+### ring slot too small for logMaxLen (512 < 1088)
+open fail
+### log names: '../escaped', two names sharing the first 32 chars, 'app' vs 'app   ' (t_name)
+   file: ./log/ServiceWithAVeryLongNameThatIsOv.rlog
+   file: ./log/_._escaped.rlog
+   file: ./log/app.rlog
+### RBLogOpen on a ring file that does not exist (t_open)
+RBLogOpen rc=-10
+   exit=0 (135 = SIGBUS); empty file left behind: no
+### consumer moved between threads: TryWrite(main) -> Start/Stop(worker) -> TryWrite(main) (t_migrate, 200,000 msgs, ring 1024)
+   exit=0   seq lines=200000 unique=200000 missing=0 out_of_order=0
+### producer crashed between claiming and publishing a slot (t_stall; RingBuf-level, not fixable in RBLog)
+after simulated crash: accepted=4095 rejected=15905
+   lines in log: 5 (5 written before the crash)
+### producer cost per call (t_lat, 100,000 calls, no contention)
+producer avg cost per RBLog call: 486 ns
+
+# done

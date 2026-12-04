@@ -1,0 +1,778 @@
+diff -ruN a/src/RBLog.c b/src/RBLog.c
+--- a/src/RBLog.c	2026-12-04 08:29:11.157816637 +0000
++++ b/src/RBLog.c	2026-12-04 08:29:11.161056953 +0000
+@@ -1,25 +1,39 @@
+ #include <NuUtil.h>
+ 
+ #include "RBLog.h"
++#include "RBLogAttach.h"
+ 
+ int RBLogOpen(RBLog_t **pLog, const size_t logMaxLen, const char *shmPath, const char *logName) {
+-    RBLog_t *log = (RBLog_t *)malloc(sizeof(RBLog_t));
+-
++    if (!pLog || !shmPath || !logName || logMaxLen < 2 || logMaxLen > (1u << 20)) {
++        return RBLOG_E_PARAM;
++    }
++    RBLog_t *log = (RBLog_t *)calloc(1, sizeof(RBLog_t));
+     if (!log) {
+-        return -20;
++        return RBLOG_E_NOMEM;
+     }
+ 
+-    for (int idx = 0; idx < sizeof(log->name); idx++) {
+-        *(log->name + idx) = ' ';
+-    }
+-    int nameLen = strlen(logName);
++    memset(log->name, ' ', sizeof(log->name));
++    size_t nameLen = strlen(logName);
+     memcpy(log->name, logName, NuMin(nameLen, sizeof(log->name)));
+-    log->logMaxLen = logMaxLen;
++    log->logMaxLen = (int)logMaxLen;
+     log->bufLen = NU_RALIGN(sizeof(RBLogBuf_t) - sizeof(char) + log->logMaxLen, 64);
++    log->fullWaitUs = 200;
++    log->shmFd = -1;
++    atomic_init(&log->dropped, 0);
++    atomic_init(&log->truncated, 0);
++    atomic_init(&log->reported, 0);
+ 
+-    log->rbInst = Attach_MpscRingBuf(shmPath);
++    size_t objSize = 0;
++    log->rbInst = rbSafeAttach(shmPath, &log->shmFd, &log->mapLen, &objSize);
+     if (!log->rbInst) {
+-        return -10;
++        free(log);
++        return RBLOG_E_ATTACH;
++    }
++    /* The largest record is sizeof(RBLogBuf_t) + logMaxLen - 1 <= bufLen. */
++    if (objSize < (size_t)log->bufLen) {
++        rbSafeDetach(log->rbInst, log->shmFd, log->mapLen);
++        free(log);
++        return RBLOG_E_SLOT_TOO_SMALL;
+     }
+ 
+     log->setLvl = LOG_LOG | LOG_ERR;
+@@ -31,9 +45,9 @@
+     if (!log) {
+         return;
+     }
+-    if (log->rbInst) {
+-        Del_MpscRingBuf(log->rbInst);
+-    }
++    /* Not Del_MpscRingBuf(): it closes the fd stored in the shared header,
++     * which may be another process's. */
++    rbSafeDetach(log->rbInst, log->shmFd, log->mapLen);
+     free(log);
+ }
+ 
+@@ -43,4 +57,16 @@
+     }
+ }
+ 
++void RBLogSetFullWaitUs(RBLog_t *log, int us) {
++    if (log) {
++        log->fullWaitUs = us < 0 ? 0 : us;
++    }
++}
+ 
++unsigned long RBLogDropped(const RBLog_t *log) {
++    return log ? atomic_load((atomic_ulong *)&log->dropped) : 0;
++}
++
++unsigned long RBLogTruncated(const RBLog_t *log) {
++    return log ? atomic_load((atomic_ulong *)&log->truncated) : 0;
++}
+diff -ruN a/src/RBLog.h b/src/RBLog.h
+--- a/src/RBLog.h	2026-12-04 08:29:11.157825060 +0000
++++ b/src/RBLog.h	2026-12-04 08:29:11.160969538 +0000
+@@ -1,7 +1,13 @@
+ #ifndef _RBLOG_H
+ #define _RBLOG_H
+ 
++#include <alloca.h>
++#include <stdarg.h>
++#include <stdatomic.h>
+ #include <stdio.h>
++#include <string.h>
++#include <sys/time.h>
++#include <time.h>
+ 
+ #include <NuUtil.h>
+ 
+@@ -13,26 +19,92 @@
+ extern "C" {
+ #endif
+ 
++/* Error codes returned by RBLogOpen (all negative). */
++#define RBLOG_E_NOMEM        (-20)
++#define RBLOG_E_ATTACH       (-10) /* shm file missing, too small, or not a RingBuf */
++#define RBLOG_E_PARAM        (-12) /* NULL argument or logMaxLen too small */
++#define RBLOG_E_SLOT_TOO_SMALL (-11) /* ring slot smaller than RBLogBufLen(logMaxLen) */
++
+ typedef struct _RBLog_t {
+     MpscRingBuf_t *rbInst;
+     int logMaxLen;
+     int bufLen;
+     int setLvl;
+     char name[32];
++    int fullWaitUs;               /* how long a producer may wait on RINGBUF_FULL before dropping */
++    int shmFd;                    /* this process's fd for the mapping (see RBLogClose)            */
++    size_t mapLen;
++    atomic_ulong dropped;         /* messages dropped (ring full / formatting error)               */
++    atomic_ulong truncated;       /* messages truncated to logMaxLen                               */
++    atomic_ulong reported;        /* drops already announced in the log                            */
+ } RBLog_t;
+ 
+-
+ int RBLogOpen(RBLog_t **pLog, const size_t logMaxLen, const char *shmPath, const char *logName);
+ void RBLogClose(RBLog_t *log);
+ 
+ void RBLogEnableDebug(RBLog_t *log);
+-
+-//int RBDebugV(RBLog_t *log, const char *format, va_list arguList);
+-//int RBLogV(RBLog_t *log, const char *format, va_list arguList);
+-//int RBErrV(RBLog_t *log, const char *format, va_list arguList);
+-//int RBDebug(RBLog_t *log, const char *format, ...);
+-//int RBLog(RBLog_t *log, const char *format, ...);
+-//int RBErr(RBLog_t *log, const char *format, ...);
++/* 0 = drop immediately when the ring is full (v1.0 behaviour). Default 200 us. */
++void RBLogSetFullWaitUs(RBLog_t *log, int us);
++unsigned long RBLogDropped(const RBLog_t *log);
++unsigned long RBLogTruncated(const RBLog_t *log);
++
++/* internal: push one record. CONTENTION / FALSE_FULL are transient and always retried;
++ * FULL is retried for up to fullWaitUs, then the record is dropped and counted. */
++__attribute__((always_inline)) inline
++static int _rbLogPush(RBLog_t *log, RBLogBuf_t *logBuf, size_t sz) {
++    struct timespec t0 = {0, 0};
++    unsigned spins = 0;
++    for (;;) {
++        ssize_t rc = Push_MpscRingBuf(log->rbInst, (void *)logBuf, sz);
++        if (rc >= 0) {
++            return 0;
++        }
++        if (rc == RINGBUF_CONTENTION || rc == RINGBUF_FALSE_FULL) {
++            cpu_relax();
++            continue;
++        }
++        if (rc == RINGBUF_FULL && log->fullWaitUs > 0) {
++            if (spins++ == 0) {
++                clock_gettime(CLOCK_MONOTONIC, &t0);
++            } else if ((spins & 63) == 0) {
++                struct timespec t1;
++                clock_gettime(CLOCK_MONOTONIC, &t1);
++                long us = (t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_nsec - t0.tv_nsec) / 1000;
++                if (us >= log->fullWaitUs) {
++                    goto DROP;
++                }
++            }
++            cpu_relax();
++            continue;
++        }
++DROP:
++        atomic_fetch_add_explicit(&log->dropped, 1, memory_order_relaxed);
++        return (int)rc;
++    }
++}
++
++/* internal: after a successful push, announce drops that have not been reported yet. */
++__attribute__((always_inline)) inline
++static void _rbLogReportDrops(RBLog_t *log) {
++    unsigned long d = atomic_load_explicit(&log->dropped, memory_order_relaxed);
++    unsigned long r = atomic_load_explicit(&log->reported, memory_order_relaxed);
++    if (__builtin_expect(d == r, 1)) {
++        return;
++    }
++    if (!atomic_compare_exchange_strong(&log->reported, &r, d)) {
++        return; /* another thread is reporting */
++    }
++    RBLogBuf_t *b = (RBLogBuf_t *)alloca(log->bufLen);
++    gettimeofday(&(b->Tv), NULL);
++    b->Level = LOG_ERR;
++    memcpy(b->LogName, log->name, sizeof(b->LogName));
++    int n = snprintf(b->LogCtx, log->logMaxLen, "RBLog: %lu message(s) dropped (ring full)\n", d - r);
++    b->MsgLen = n;
++    if (_rbLogPush(log, b, sizeof(RBLogBuf_t) + n) < 0) {
++        /* could not report either; let a later call try again */
++        atomic_fetch_sub(&log->reported, d - r);
++    }
++}
+ 
+ #define _implLogInst(lvl,LVL) \
+ __attribute__((always_inline)) inline \
+@@ -44,20 +116,27 @@
+     gettimeofday(&(logBuf->Tv), NULL); \
+     logBuf->Level = (LOG_##LVL); \
+     memcpy(logBuf->LogName, log->name, sizeof(((RBLogBuf_t *)0)->LogName)); \
+-    int msgLen = vsnprintf(logBuf->LogCtx, log->logMaxLen, \
+-             format, arguList); \
++    int msgLen = vsnprintf(logBuf->LogCtx, log->logMaxLen, format, arguList); \
++    if (msgLen < 0) { \
++        atomic_fetch_add_explicit(&log->dropped, 1, memory_order_relaxed); \
++        return msgLen; \
++    } \
++    if (msgLen >= log->logMaxLen) { \
++        /* v1.0 pushed the untruncated length: the record was rejected, or (with a  \
++         * larger ring slot) memcpy read past this stack buffer. Clamp instead.     */ \
++        msgLen = log->logMaxLen - 1; \
++        size_t fl = strlen(format); \
++        if (fl && format[fl - 1] == '\n') { \
++            logBuf->LogCtx[msgLen - 1] = '\n'; \
++        } \
++        atomic_fetch_add_explicit(&log->truncated, 1, memory_order_relaxed); \
++    } \
+     logBuf->MsgLen = msgLen; \
+-    /* size of null terminal is include in RBLogBuf_t. */ \
+-    int lmt = 3; \
+-    int rc = RINGBUF_SUCCESS; \
+-    do { \
+-        rc = Push_MpscRingBuf(log->rbInst, (void *)logBuf, \
+-                sizeof(RBLogBuf_t) + logBuf->MsgLen); \
+-    } while (rc < 0 && rc != RINGBUF_FULL && --lmt > 0); \
+-\
++    int rc = _rbLogPush(log, logBuf, sizeof(RBLogBuf_t) + msgLen); \
+     if (rc < 0) { \
+         return rc; \
+     } \
++    _rbLogReportDrops(log); \
+     return msgLen; \
+ }\
+ static __attribute__((unused)) \
+diff -ruN a/src/RBLogAttach.h b/src/RBLogAttach.h
+--- a/src/RBLogAttach.h	1970-01-01 00:00:00.000000000 +0000
++++ b/src/RBLogAttach.h	2026-12-04 08:29:11.161203990 +0000
+@@ -0,0 +1,55 @@
++#ifndef _RBLOGATTACH_H
++#define _RBLOGATTACH_H
++
++/*
++ * Safe attach / detach of an MPSC RingBuf created by RBcreator.
++ *
++ * Works around RingBuf v1 problems (see the review report):
++ *  - Attach_MpscRingBuf() opens with O_CREAT, so a missing file is created empty
++ *    and reading its header raises SIGBUS. We stat the file first.
++ *  - Attach stores this process's fd in the *shared* header, and Del_MpscRingBuf()
++ *    closes whatever fd is stored there, which may belong to another process's
++ *    attach. We remember our own fd and munmap/close ourselves.
++ *  - There is no public getter for the slot size, so we read it from the header.
++ *
++ * Remove this file once RingBuf exposes a safe Attach/Detach and ObjSize_*().
++ */
++
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <RingBuf_private.h>
++
++static inline MpscRingBuf_t *rbSafeAttach(const char *shmPath, int *outFd, size_t *outLen, size_t *outObjSize) {
++    struct stat st;
++    if (!shmPath || stat(shmPath, &st) != 0 || (size_t)st.st_size < sizeof(RingBuf_t)) {
++        return NULL;
++    }
++    MpscRingBuf_t *rb = Attach_MpscRingBuf(shmPath);
++    if (!rb) {
++        return NULL;
++    }
++    RingBuf_t *r = (RingBuf_t *)rb;
++    if ((size_t)st.st_size != r->totalSize_ || r->objNum_ < 2 || (r->objNum_ & (r->objNum_ - 1))) {
++        /* not an MPSC RingBuf of the advertised size */
++        munmap(rb, r->totalSize_ ? r->totalSize_ : sizeof(RingBuf_t));
++        return NULL;
++    }
++    *outFd = r->fd; /* ours: Attach has just written it */
++    *outLen = r->totalSize_;
++    *outObjSize = r->objSize_;
++    return rb;
++}
++
++static inline void rbSafeDetach(MpscRingBuf_t *rb, int fd, size_t len) {
++    if (rb) {
++        munmap(rb, len);
++    }
++    if (fd >= 0) {
++        close(fd);
++    }
++}
++
++#endif /* _RBLOGATTACH_H */
+diff -ruN a/src/RBLogWriter.c b/src/RBLogWriter.c
+--- a/src/RBLogWriter.c	2026-12-04 08:29:11.157841121 +0000
++++ b/src/RBLogWriter.c	2026-12-04 08:29:11.161082419 +0000
+@@ -1,3 +1,6 @@
++#include <pthread.h>
++#include <stdatomic.h>
++
+ #include <NuStr.h>
+ #include <NuThread.h>
+ #include <NuFileStream.h>
+@@ -6,6 +9,7 @@
+ 
+ #include "RBLogUtil.h"
+ #include "RBLogWriter.h"
++#include "RBLogAttach.h"
+ 
+ #ifdef MEASURE
+ #define MSG_POS 33
+@@ -15,26 +19,38 @@
+ #define PREFIX_LEN 22
+ #endif
+ 
++/* Records drained before the files are flushed, so a busy ring cannot delay a flush forever. */
++#define RBW_MAX_BATCH 4096
++
+ typedef struct _RBLogWItem_t {
+     char name[32];
+     NuFileStream_t *logFile;
+-    int unflushCnt;
+ } RBLogWItem_t;
+ 
+ struct _RBLogWriter_t {
+-    bool alive;
++    atomic_bool alive;
+     bool flushOneByOne;
+     int slpUs;
+     char *logBasePath;
+     NuThread_t thdHdl;
++    bool thdRunning;
++    /* RingBuf binds the consumer role to the first OS thread that pops
++     * (thread-local cached tail). Consuming from another thread later corrupts
++     * the ring, so we remember the owner and refuse other threads. */
++    bool ownerSet;
++    pthread_t owner;
+     MpscRingBuf_t *rbInst;
++    int shmFd;
++    size_t mapLen;
++    size_t maxMsgLen;
+     base_vector_t itemVec;
++    time_t tzCacheSec;            /* local-time cache, refreshed once per second */
++    char tzCacheHms[8];
+     char prefix[40];    /* "HH:mm:ss.SSSSSS HH:mm:ss.SSSSSS [MSG] ", 38 char */
+                         /* "HH:mm:ss.SSSSSS [MSG] ", 22 char */
+ };
+ 
+ /* private function. */
+-__attribute__((always_inline)) inline
+ static void rbItemFree(RBLogWItem_t *item) {
+     if (!item) {
+         return;
+@@ -43,41 +59,52 @@
+         NuFStreamFlush(item->logFile);
+         NuFStreamClose(item->logFile);
+     }
++    free(item);
++}
++
++/* Producers choose the name; never let it pick a path. Keep [A-Za-z0-9._-],
++ * map everything else to '_', and never start with '.'. */
++static void rbSanitizeName(const char *name32, char *out /* >= 33 */) {
++    int n = 32;
++    while (n > 0 && (name32[n - 1] == ' ' || name32[n - 1] == '\0')) {
++        n--;
++    }
++    for (int i = 0; i < n; i++) {
++        char c = name32[i];
++        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
++        out[i] = ok ? c : '_';
++    }
++    if (n == 0) {
++        out[n++] = '_';
++    }
++    if (out[0] == '.') {
++        out[0] = '_';
++    }
++    out[n] = '\0';
+ }
+ 
+-__attribute__((always_inline)) inline
+ static RBLogWItem_t *rbItemNew(const char *logPath, const char *name) {
+-    RBLogWItem_t *item = (RBLogWItem_t *)malloc(sizeof(RBLogWItem_t));
++    RBLogWItem_t *item = (RBLogWItem_t *)calloc(1, sizeof(RBLogWItem_t));
+     if (!item) {
+         return NULL;
+     }
+ 
+     char filePath[512];
+-    char fileName[36];
+-    item->unflushCnt = 0;
++    char fileName[33];
+     memcpy(item->name, name, sizeof(item->name));
+-    memcpy(fileName, item->name, sizeof(item->name));
+-    char *ptr = fileName + sizeof(item->name);
+-    while (--ptr > fileName) {
+-        if (*ptr != ' ') {
+-            break;
+-        }
+-    }
+-    *(++ptr) = '\0';
++    rbSanitizeName(item->name, fileName);
+     snprintf(filePath, sizeof(filePath), "%s/%s.rlog", logPath, fileName);
+ 
+-    int rc = NuFStreamOpen(&(item->logFile), filePath, "a+");
+-    if (rc < 0) {
++    if (NuFStreamOpen(&(item->logFile), filePath, "a+") < 0) {
++        item->logFile = NULL;
+         rbItemFree(item);
+         return NULL;
+     }
+-
+     return item;
+ }
+ 
+ static void rbItemFlush(RBLogWItem_t *item) {
+     NuFStreamFlush(item->logFile);
+-    item->unflushCnt = 0;
+ }
+ 
+ __attribute__((always_inline)) inline
+@@ -94,12 +121,10 @@
+         ++ vecIt;
+     }
+ 
+-    /* not found. */
+     item = rbItemNew(lw->logBasePath, name);
+     if (item) {
+         base_vector_push(&(lw->itemVec), item);
+     }
+-
+     return item;
+ }
+ 
+@@ -108,19 +133,47 @@
+     base_vector_foreach(&(lw->itemVec), (NuEventFn) &rbItemFlush);
+ }
+ 
+-__attribute__((always_inline)) inline
++/* HH:MM:SS.ffffff in the process's local time zone (NuTimeToStr hard-codes UTC+8). */
++static void rbTimeToStr(RBLogWriter_t *lw, const struct timeval *tv, char *out) {
++    if (tv->tv_sec != lw->tzCacheSec) {
++        struct tm tm;
++        localtime_r(&tv->tv_sec, &tm);
++        char tmp[16];
++        snprintf(tmp, sizeof(tmp), "%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec);
++        memcpy(lw->tzCacheHms, tmp, 8);
++        lw->tzCacheSec = tv->tv_sec;
++    }
++    memcpy(out, lw->tzCacheHms, 8);
++    out[8] = '.';
++    long us = tv->tv_usec;
++    for (int i = 14; i >= 9; i--) {
++        out[i] = (char)('0' + us % 10);
++        us /= 10;
++    }
++}
++
+ static int rbWriterWkCb(RBLogBuf_t *logBuf, RBLogWriter_t *lw) {
+     RBLogWItem_t *item = findItem(lw, logBuf->LogName);
+     char *msgType = lw->prefix + MSG_POS;
+     if (!item) {
+-        return -10;
++        return 0; /* consumed but unwritable: still "success" so draining continues */
++    }
++
++    /* Never trust MsgLen from shared memory: clamp it to the slot. */
++    int len = logBuf->MsgLen;
++    if (len < 0) {
++        len = 0;
++    } else if ((size_t)len > lw->maxMsgLen) {
++        len = (int)lw->maxMsgLen;
+     }
++    /* A NUL inside the message (v1.0 producers at exactly logMaxLen) ends it. */
++    len = (int)strnlen(logBuf->LogCtx, (size_t)len);
+ 
+ #ifdef MEASURE
+     char *writeTime = lw->prefix + 16;
+     struct timeval tv;
+     gettimeofday(&(tv), NULL);
+-    NuTimeToStr(&(tv), writeTime);
++    rbTimeToStr(lw, &tv, writeTime);
+     writeTime[15] = ' ';
+ #endif
+ 
+@@ -132,71 +185,98 @@
+         memcpy(msgType, "DBG", 3);
+     }
+ 
+-    NuTimeToStr(&(logBuf->Tv), lw->prefix);
++    rbTimeToStr(lw, &(logBuf->Tv), lw->prefix);
+     lw->prefix[15] = ' ';
+ 
+     NuFStreamWriteN(item->logFile, lw->prefix, PREFIX_LEN);
+-    NuFStreamWriteN(item->logFile, logBuf->LogCtx, logBuf->MsgLen);
++    NuFStreamWriteN(item->logFile, logBuf->LogCtx, len);
++    if (len == 0 || logBuf->LogCtx[len - 1] != '\n') {
++        NuFStreamWriteN(item->logFile, "\n", 1); /* never merge two records into one line */
++    }
+ 
+-    if (lw->flushOneByOne || ++item->unflushCnt >= 10) {
++    if (lw->flushOneByOne) {
+         rbItemFlush(item);
+     }
+-    return logBuf->MsgLen;
++    return 0;
+ }
+ 
+-__attribute__((always_inline)) inline
+-static void rbWriterWork(RBLogWriter_t *lw) {
+-    int rc = 0;
++/* Returns the number of records drained. */
++static int rbWriterWork(RBLogWriter_t *lw) {
+     int readCnt = 0;
+-    do {
+-        rc = Pop_w_cb_MpscRingBuf(lw->rbInst, (Pop_cb)&rbWriterWkCb, (void *)lw);
+-        if (rc > 0) {
+-            readCnt++;
++    while (readCnt < RBW_MAX_BATCH) {
++        int rc = Pop_w_cb_MpscRingBuf(lw->rbInst, (Pop_cb)&rbWriterWkCb, (void *)lw);
++        if (rc < 0) {
++            break;
+         }
+-    } while (rc >= 0);
+-
++        readCnt++;
++    }
+     if (readCnt > 0 && !lw->flushOneByOne) {
+         rbWriterFlush(lw);
+     }
++    return readCnt;
++}
++
++static bool rbClaimConsumer(RBLogWriter_t *lw) {
++    pthread_t self = pthread_self();
++    if (!lw->ownerSet) {
++        lw->owner = self;
++        lw->ownerSet = true;
++        return true;
++    }
++    return pthread_equal(lw->owner, self);
+ }
+ 
+-__attribute__((always_inline)) inline
+ static void rbWriterWorkThd(RBLogWriter_t *lw) {
+-    for (;;) {
+-        rbWriterWork(lw);
+-        if (!lw->alive) {
+-            break;
++    rbClaimConsumer(lw);
++    while (atomic_load_explicit(&lw->alive, memory_order_acquire)) {
++        if (rbWriterWork(lw) == 0) {
++            usleep(lw->slpUs); /* sleep only when the ring was empty */
+         }
+-        usleep(lw->slpUs);
++    }
++    /* final drain: everything pushed before Stop() is written */
++    while (rbWriterWork(lw) > 0) {
+     }
+     NuThdReturn();
+ }
+ 
+ /* public function. */
+ int RBWriterOpen(RBLogWriter_t **pLw, const char *shmPath, const char *logPath) {
+-    RBLogWriter_t *lw = (RBLogWriter_t *)malloc(sizeof(RBLogWriter_t));
+-    int len = strlen(logPath);
++    if (!pLw || !shmPath || !logPath) {
++        return -12;
++    }
++    RBLogWriter_t *lw = (RBLogWriter_t *)calloc(1, sizeof(RBLogWriter_t));
+     if (!lw) {
+         return -20;
+     }
+-    lw->alive = false;
++    size_t len = strlen(logPath);
++    atomic_init(&lw->alive, false);
+     lw->flushOneByOne = false;
+-    base_vector_init(&(lw->itemVec), 16);
++    lw->shmFd = -1;
++    lw->tzCacheSec = (time_t)-1;
+ #ifdef MEASURE
+     memcpy(lw->prefix, "HH:mm:ss.SSSSSS HH:mm:ss.SSSSSS [MSG] ", 39);
+ #else
+     memcpy(lw->prefix, "HH:mm:ss.SSSSSS [MSG] ", 23);
+ #endif
+-    lw->logBasePath = (char *)malloc(sizeof(char) * (len + 1));
++    lw->logBasePath = (char *)malloc(len + 1);
+     if (!(lw->logBasePath)) {
++        free(lw);
+         return -20;
+     }
+-    lw->thdHdl = 0;
+     memcpy(lw->logBasePath, logPath, len + 1);
+-    lw->rbInst = Attach_MpscRingBuf(shmPath);
+-    if (!lw->rbInst) {
++
++    size_t objSize = 0;
++    lw->rbInst = rbSafeAttach(shmPath, &lw->shmFd, &lw->mapLen, &objSize);
++    if (!lw->rbInst || objSize < sizeof(RBLogBuf_t)) {
++        if (lw->rbInst) {
++            rbSafeDetach(lw->rbInst, lw->shmFd, lw->mapLen);
++        }
++        free(lw->logBasePath);
++        free(lw);
+         return -10;
+     }
++    lw->maxMsgLen = objSize - offsetof(RBLogBuf_t, LogCtx);
++    base_vector_init(&(lw->itemVec), 16);
+ 
+     *pLw = lw;
+     return 0;
+@@ -206,12 +286,9 @@
+     if (!lw) {
+         return;
+     }
+-    if (lw->rbInst) {
+-        Del_MpscRingBuf(lw->rbInst);
+-    }
+-    if (lw->logBasePath) {
+-        free(lw->logBasePath);
+-    }
++    RBWriterStop(lw);
++    rbSafeDetach(lw->rbInst, lw->shmFd, lw->mapLen);
++    free(lw->logBasePath);
+     base_vector_foreach(&(lw->itemVec), (NuEventFn) &rbItemFree);
+     base_vector_destroy(&(lw->itemVec));
+     free(lw);
+@@ -221,25 +298,38 @@
+     lw->flushOneByOne = true;
+ }
+ 
+-/* Handle recv from q by caller. */
+-void RBWriterTryWrite(RBLogWriter_t *lw) {
+-    rbWriterWork(lw);
+-}
+-
+-/* Create another thread to recv from q. */
+-void RBWriterStart(RBLogWriter_t *lw, const int usSleep) {
+-    lw->alive = true;
+-    lw->slpUs = usSleep;
+-    /* create thread here. */
+-    NuThdCreate((NuThdFn)&rbWriterWorkThd, lw, &(lw->thdHdl));
++/* Handle recv from q by caller. Returns records written, or -1 if called from a
++ * thread other than the one that consumes this ring (see rbClaimConsumer). */
++int RBWriterTryWrite(RBLogWriter_t *lw) {
++    if (lw->thdRunning || !rbClaimConsumer(lw)) {
++        return -1;
++    }
++    return rbWriterWork(lw);
++}
++
++/* Create another thread to recv from q. Fails (-1) if the caller's thread already
++ * consumed with RBWriterTryWrite: one writer is either polled or threaded. */
++int RBWriterStart(RBLogWriter_t *lw, const int usSleep) {
++    if (lw->thdRunning || lw->ownerSet) {
++        return -1;
++    }
++    lw->slpUs = usSleep > 0 ? usSleep : 100;
++    atomic_store_explicit(&lw->alive, true, memory_order_release);
++    if (NuThdCreate((NuThdFn)&rbWriterWorkThd, lw, &(lw->thdHdl)) < 0) {
++        atomic_store(&lw->alive, false);
++        return -1;
++    }
++    lw->thdRunning = true;
++    return 0;
+ }
+ 
++/* Not async-signal-safe (joins the thread): call it from normal code, not from a
++ * signal handler. In a handler, only set a flag. */
+ void RBWriterStop(RBLogWriter_t *lw) {
+-    lw->alive = false;
+-    if (lw->thdHdl) {
+-        NuThdKill(lw->thdHdl, 0);
+-        NuThdJoin(lw->thdHdl);
++    if (!lw || !lw->thdRunning) {
++        return;
+     }
++    atomic_store_explicit(&lw->alive, false, memory_order_release);
++    NuThdJoin(lw->thdHdl);
++    lw->thdRunning = false;
+ }
+-
+-
+diff -ruN a/src/RBLogWriter.h b/src/RBLogWriter.h
+--- a/src/RBLogWriter.h	2026-12-04 08:29:11.157851746 +0000
++++ b/src/RBLogWriter.h	2026-12-04 08:29:11.161155601 +0000
+@@ -14,10 +14,14 @@
+ 
+ void RBWriterFlushOneByOne(RBLogWriter_t *lw);
+ /* Handle recv from q by caller. */
+-void RBWriterTryWrite(RBLogWriter_t *lw);
++/* Returns records written, or -1 when called from a thread other than the ring's
++ * consumer thread (RingBuf binds the consumer role to one OS thread). */
++int RBWriterTryWrite(RBLogWriter_t *lw);
+ 
+ /* Create another thread to recv from q. */
+-void RBWriterStart(RBLogWriter_t *lw, const int usSleep);
++/* Returns 0, or -1 if already running or if RBWriterTryWrite was used before. */
++int RBWriterStart(RBLogWriter_t *lw, const int usSleep);
++/* Drains the ring, then joins the thread. NOT async-signal-safe. */
+ void RBWriterStop(RBLogWriter_t *lw);
+ 
+ 
+diff -ruN a/test/TestWriter.c b/test/TestWriter.c
+--- a/test/TestWriter.c	2026-12-04 08:29:11.157903153 +0000
++++ b/test/TestWriter.c	2026-12-04 08:29:11.161258828 +0000
+@@ -8,18 +8,16 @@
+ #include "TestUtil.h"
+ 
+ #define CALL_THREAD 0
+-volatile bool isAlive = true;
++volatile sig_atomic_t isAlive = true;
+ 
+ static void _sig(int sig, void *argu) {
+-    RBLogWriter_t *writer = (RBLogWriter_t *)argu;
+-
++    (void)argu;
+     switch (sig) {
+         case SIGTERM:
+         case SIGQUIT:
+         case SIGKILL:
+         case SIGINT:
+-            isAlive = false;
+-            RBWriterStop(writer);
++            isAlive = false;   /* only a flag: see RBWriterStop() */
+             break;
+         default:
+             break;
+diff -ruN a/writer/LogWriter_main.c b/writer/LogWriter_main.c
+--- a/writer/LogWriter_main.c	2026-12-04 08:29:11.157931397 +0000
++++ b/writer/LogWriter_main.c	2026-12-04 08:29:11.161225989 +0000
+@@ -8,18 +8,18 @@
+ 
+ #include <RBLogWriter.h>
+ 
+-volatile bool isAlive = true;
++volatile sig_atomic_t isAlive = true;
+ 
+ static void sig(int sig, void *argu) {
+-    RBLogWriter_t *writer = (RBLogWriter_t *)argu;
+-
++    (void)argu;
++    /* Signal context: only set flags. RBWriterStop() joins a thread and is
++     * not async-signal-safe, so main() calls it after the loop. */
+     switch (sig) {
+         case SIGTERM:
+         case SIGQUIT:
+         case SIGKILL:
+         case SIGINT:
+             isAlive = false;
+-            RBWriterStop(writer);
+             NuDaemonStop();
+             break;
+         default:
+@@ -103,10 +103,16 @@
+         RBWriterFlushOneByOne(writer);
+     }
+ 
+-    RBWriterStart(writer, flushInterval);
++    if (RBWriterStart(writer, flushInterval) < 0) {
++        printf("start fail\n");
++        RBWriterClose(writer);
++        return EXIT_FAILURE;
++    }
+     while (isAlive) {
+         sleep(1);
+     }
++    RBWriterStop(writer);   /* drains everything still in the ring */
++    RBWriterClose(writer);
+ 
+     return EXIT_SUCCESS;
+ }

@@ -1,0 +1,24 @@
+== NuLib / NuUtil (only part RBLog needs)
+   ok   (nulib_init, warnings: 0)
+   ok   (nuutil, warnings: 0)
+== RingBuf (release, static) + RBcreator
+   ok   (ringbuf_release, warnings: 0)
+   ok   (rbcreator, warnings: 0)
+== RingBuf (release, dynamic) - build check only, separate copy
+   ok   (ringbuf_dynamic, warnings: 0)
+== RingBuf (debug, static) for test/c
+   ok   (ringbuf_debug, warnings: 1)
+== RingBuf with ThreadSanitizer / AddressSanitizer+UBSan
+   ok
+== RBLog: library, writer, tests
+   ok   (RBLog_src, warnings: 0)
+   ok   (RBLog_writer, warnings: 0)
+   ok   (RBLog_test, warnings: 0)
+== RBLog-fixed: library, writer, tests
+   ok   (RBLog-fixed_src, warnings: 0)
+   ok   (RBLog-fixed_writer, warnings: 0)
+   ok   (RBLog-fixed_test, warnings: 0)
+== test/cpp (upstream Makefile cannot build it: links NuUtil, misses -I../../cpp)
+   ok   (ringbuf_cpp_test, warnings: 14)
+   ok   (ringbuf_cpp_test_asan, warnings: 0)
+== build complete
